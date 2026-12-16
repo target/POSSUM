@@ -283,14 +283,6 @@ public class PrinterDevice implements StatusUpdateListener {
             boolean paperEmptyError = jposException.getErrorCode() == 114
                     && jposException.getErrorCodeExtended() == 203;
 
-            boolean badPrintContentError = jposException.getErrorCode() == 106
-                    || (jposException.getErrorCode() == 114 && jposException.getErrorCodeExtended() == 207);
-
-            if (badPrintContentError) {
-                log.failure("Detected invalid print content error", 13, jposException);
-                throw new PrinterException(PrinterError.INVALID_FORMAT);
-            }
-
             if (failureOrDisabledError) {
                 log.failure("Device failure/disabled detected.", 18, jposException);
             }

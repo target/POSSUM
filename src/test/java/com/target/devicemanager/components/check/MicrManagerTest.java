@@ -147,6 +147,30 @@ public class MicrManagerTest {
     }
 
     @Test
+    public void connect_WhenCalledAgain_StillConnects() {
+        when(mockMicrDevice.tryLock()).thenReturn(true);
+        micrManager.connect();
+        micrManager.connect();
+        verify(mockMicrDevice, times(2)).connect();
+        verify(mockMicrDevice, times(2)).unlock();
+    }
+
+    @Test
+    public void eventsAndCancellation_WhenNoClient_DoNotFail() {
+        micrManager.cancelCheckRead();
+        micrManager.micrDataEventOccurred(new MicrDataEvent(mockMicrDevice, new MicrData()));
+        micrManager.micrErrorEventOccurred(new MicrErrorEvent(mockMicrDevice, new JposException(JposConst.JPOS_E_FAILURE)));
+        verify(mockMicrDevice).setCheckCancelReceived(true);
+    }
+
+    @Test
+    public void getStatus_WhenCacheManagerIsNull_ReturnsCurrentHealth() {
+        when(mockMicrDevice.isConnected()).thenReturn(true);
+        when(mockMicrDevice.getDeviceName()).thenReturn("micr");
+        assertEquals(DeviceHealth.READY, micrManager.getStatus().getHealthStatus());
+    }
+
+    @Test
     public void reconnect_WhenLockAndConnectSucceed_Reconnects() {
         //arrange
         when(mockMicrDevice.tryLock()).thenReturn(true);
