@@ -45,14 +45,14 @@ public class PrinterController {
     @PostMapping(value = "/print")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "OK"),
-            @ApiResponse(responseCode = "400", description = "COVER_OPEN, OUT_OF_PAPER, INVALID_FORMAT",
+            @ApiResponse(responseCode = "400", description = "COVER_OPEN, OUT_OF_PAPER, INVALID_FORMAT, PAPER_JAM",
                     content = @Content(schema = @Schema(implementation = PrinterError.class))),
             @ApiResponse(responseCode = "408", description = "PRINTER_TIME_OUT",
                     content = @Content(schema = @Schema(implementation = PrinterError.class))),
-            @ApiResponse(responseCode = "500", description = "UNEXPECTED_ERROR",
-                    content = @Content(schema = @Schema(implementation = DeviceError.class))),
-            @ApiResponse(responseCode = "404", description = "DEVICE_OFFLINE",
-                    content = @Content(schema = @Schema(implementation = DeviceError.class))),
+            @ApiResponse(responseCode = "500", description = "UNEXPECTED_ERROR, PRINT_HEAD_FAILURE",
+                    content = @Content(schema = @Schema(implementation = PrinterError.class))),
+            @ApiResponse(responseCode = "404", description = "DEVICE_OFFLINE, ILLEGAL_OPERATION",
+                    content = @Content(schema = @Schema(implementation = PrinterError.class))),
             @ApiResponse(responseCode = "409", description = "DEVICE_BUSY",
                     content = @Content(schema = @Schema(implementation = DeviceError.class)))
     })

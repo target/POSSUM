@@ -19,6 +19,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.http.HttpStatus;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -28,6 +29,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.locks.Lock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.*;
 
@@ -158,6 +160,22 @@ public class PrinterManagerTest {
         //assert
         verify(mockPrinterDevice).connect();
         verify(mockPrinterDevice).unlock();
+    }
+
+    @Test
+    public void connect_WhenCalledAgain_StillConnects() {
+        when(mockPrinterDevice.tryLock()).thenReturn(true);
+        printerManager.connect();
+        printerManager.connect();
+        verify(mockPrinterDevice, times(2)).connect();
+        verify(mockPrinterDevice, times(2)).unlock();
+    }
+
+    @Test
+    public void getStatus_WhenCacheManagerIsNull_ReturnsCurrentHealth() {
+        when(mockPrinterDevice.isConnected()).thenReturn(true);
+        when(mockPrinterDevice.getDeviceName()).thenReturn("printer");
+        assertEquals(DeviceHealth.READY, printerManager.getStatus().getHealthStatus());
     }
 
     @Test
@@ -460,6 +478,244 @@ public class PrinterManagerTest {
         catch (PrinterException printerException) {
             verify(mockPrinterDevice).printContent(testContents, PrinterStationType.CHECK_PRINTER.getValue());
             assertEquals(PrinterError.UNEXPECTED_ERROR, printerException.getDeviceError());
+            verify(mockPrinterLock).unlock();
+            return;
+        }
+
+        fail("Expected Exception, but got none");
+    }
+
+    @Test
+    public void frankCheck_WhenDeviceThrowsTimeout_ThrowsMicrTimeOut() throws PrinterException, JposException {
+        //arrange
+        List<PrinterContent> testContents = new ArrayList<>();
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_TIMEOUT)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        //act
+        try {
+            printerManager.frankCheck(testContents);
+        }
+
+        //assert
+        catch (PrinterException printerException) {
+            assertEquals(PrinterError.MICR_TIME_OUT, printerException.getDeviceError());
+            verify(mockPrinterLock).unlock();
+            return;
+        }
+
+        fail("Expected Exception, but got none");
+    }
+
+    @Test
+    public void frankCheck_WhenDeviceThrowsSlipEmpty_ThrowsInsertCheck() throws PrinterException, JposException {
+        //arrange
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_EXTENDED, 204)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        //act
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.frankCheck(new ArrayList<>()));
+
+        //assert
+        assertEquals(PrinterError.INSERT_CHECK, printerException.getDeviceError());
+        assertEquals("INSERT_CHECK", printerException.getDeviceError().getCode());
+        assertEquals("Insert the check and try again.", printerException.getDeviceError().getDescription());
+        assertEquals(HttpStatus.BAD_REQUEST, printerException.getDeviceError().getStatusCode());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void frankCheck_WhenDeviceThrowsSlipForm_ThrowsRemoveCheck() throws JposException, PrinterException {
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_EXTENDED, 205)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.frankCheck(new ArrayList<>()));
+
+        assertEquals(PrinterError.REMOVE_CHECK, printerException.getDeviceError());
+        assertEquals("REMOVE_CHECK", printerException.getDeviceError().getCode());
+        assertEquals("Remove the check and try again.", printerException.getDeviceError().getDescription());
+        assertEquals(HttpStatus.BAD_REQUEST, printerException.getDeviceError().getStatusCode());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void printReceipt_WhenDeviceThrowsPaperJam_ThrowsPaperJam() throws DeviceException, JposException {
+        //arrange
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_FAILURE, 10157)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        //act
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.printReceipt(new ArrayList<>()));
+
+        //assert
+        assertEquals(PrinterError.PAPER_JAM, printerException.getDeviceError());
+        assertEquals("PAPER_JAM", printerException.getDeviceError().getCode());
+        assertEquals("The printer has experienced a jam. Please clear it and try again.", printerException.getDeviceError().getDescription());
+        assertEquals(HttpStatus.BAD_REQUEST, printerException.getDeviceError().getStatusCode());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void printReceipt_WhenDeviceThrowsPrintHeadFailure_ThrowsPrintHeadFailure() throws DeviceException, JposException {
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_FAILURE, 10159)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.printReceipt(new ArrayList<>()));
+
+        assertEquals(PrinterError.PRINT_HEAD_FAILURE, printerException.getDeviceError());
+        assertEquals("PRINT_HEAD_FAILURE", printerException.getDeviceError().getCode());
+        assertEquals("The print head has experienced a failure. Please contact the CSC.", printerException.getDeviceError().getDescription());
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, printerException.getDeviceError().getStatusCode());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void printReceipt_WhenDeviceThrowsInvalidBarcode_ThrowsInvalidFormat() throws DeviceException, JposException {
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_ILLEGAL, 10181)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.printReceipt(new ArrayList<>()));
+
+        assertEquals(PrinterError.INVALID_FORMAT, printerException.getDeviceError());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void printReceipt_WhenDeviceThrowsGeneric106_ThrowsIllegalOperation() throws DeviceException, JposException {
+        //arrange
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_ILLEGAL)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        //act
+        PrinterException printerException = assertThrows(PrinterException.class, () -> printerManager.printReceipt(new ArrayList<>()));
+
+        //assert
+        assertEquals(PrinterError.ILLEGAL_OPERATION, printerException.getDeviceError());
+        assertEquals(HttpStatus.NOT_FOUND, printerException.getDeviceError().getStatusCode());
+    }
+
+    private void assertReceiptJposError(int code, int extendedCode, DeviceError expectedError) throws JposException, PrinterException {
+        List<PrinterContent> contents = new ArrayList<>();
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(code, extendedCode)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        PrinterException exception = assertThrows(PrinterException.class, () -> printerManager.printReceipt(contents));
+
+        assertEquals(expectedError, exception.getDeviceError());
+        verify(mockPrinterDevice).printContent(contents, PrinterStationType.RECEIPT_PRINTER.getValue());
+        verify(mockPrinterLock).unlock();
+    }
+
+    @Test
+    public void printReceipt_When106_10170_ThrowsIllegalOperation() throws JposException, PrinterException {
+        assertReceiptJposError(106, 10170, PrinterError.ILLEGAL_OPERATION);
+    }
+
+    @Test
+    public void printReceipt_When106_10180_ThrowsInvalidFormat() throws JposException, PrinterException {
+        assertReceiptJposError(106, 10180, PrinterError.INVALID_FORMAT);
+    }
+
+    @Test
+    public void printReceipt_When106_10182_ThrowsInvalidFormat() throws JposException, PrinterException {
+        assertReceiptJposError(106, 10182, PrinterError.INVALID_FORMAT);
+    }
+
+    @Test
+    public void printReceipt_When114_201_ThrowsCoverOpen() throws JposException, PrinterException {
+        assertReceiptJposError(114, 201, PrinterError.COVER_OPEN);
+    }
+
+    @Test
+    public void printReceipt_When114_203_ThrowsOutOfPaper() throws JposException, PrinterException {
+        assertReceiptJposError(114, 203, PrinterError.OUT_OF_PAPER);
+    }
+
+    @Test
+    public void printReceipt_When114_204_ThrowsInsertCheck() throws JposException, PrinterException {
+        assertReceiptJposError(114, 204, PrinterError.INSERT_CHECK);
+    }
+
+    @Test
+    public void printReceipt_When114_205_ThrowsRemoveCheck() throws JposException, PrinterException {
+        assertReceiptJposError(114, 205, PrinterError.REMOVE_CHECK);
+    }
+
+    @Test
+    public void printReceipt_When114_206_ThrowsInvalidFormat() throws JposException, PrinterException {
+        assertReceiptJposError(114, 206, PrinterError.INVALID_FORMAT);
+    }
+
+    @Test
+    public void printReceipt_When114_207_ThrowsInvalidFormat() throws JposException, PrinterException {
+        assertReceiptJposError(114, 207, PrinterError.INVALID_FORMAT);
+    }
+
+    @Test
+    public void printReceipt_When111_10156_ThrowsPaperJam() throws JposException, PrinterException {
+        assertReceiptJposError(111, 10156, PrinterError.PAPER_JAM);
+    }
+
+    @Test
+    public void printReceipt_When111_10155_ThrowsUnexpectedError() throws JposException, PrinterException {
+        assertReceiptJposError(111, 10155, DeviceError.UNEXPECTED_ERROR);
+    }
+
+    @Test
+    public void printReceipt_When111_10158_ThrowsUnexpectedError() throws JposException, PrinterException {
+        assertReceiptJposError(111, 10158, DeviceError.UNEXPECTED_ERROR);
+    }
+
+    @Test
+    public void printReceipt_When111WithoutExtendedCode_ThrowsUnexpectedError() throws JposException, PrinterException {
+        assertReceiptJposError(111, 0, DeviceError.UNEXPECTED_ERROR);
+    }
+
+    @Test
+    public void printReceipt_When113_1154_ThrowsDeviceBusy() throws JposException, PrinterException {
+        assertReceiptJposError(113, 1154, DeviceError.DEVICE_BUSY);
+    }
+
+    @Test
+    public void printReceipt_When113_10154_ThrowsDeviceBusy() throws JposException, PrinterException {
+        assertReceiptJposError(113, 10154, DeviceError.DEVICE_BUSY);
+    }
+
+    @Test
+    public void printReceipt_When114UnknownExtendedCode_ThrowsUnexpectedError() throws JposException, PrinterException {
+        assertReceiptJposError(114, 999, DeviceError.UNEXPECTED_ERROR);
+    }
+
+    @Test
+    public void printReceipt_When106WithJamExtendedCode_ThrowsIllegalOperation() throws JposException, PrinterException {
+        assertReceiptJposError(106, 10157, PrinterError.ILLEGAL_OPERATION);
+    }
+
+    @Test
+    public void printReceipt_When111WithBarcodeExtendedCode_ThrowsUnexpectedError() throws JposException, PrinterException {
+        assertReceiptJposError(111, 10180, DeviceError.UNEXPECTED_ERROR);
+    }
+
+    @Test
+    public void printReceipt_When113WithJamExtendedCode_ThrowsDeviceBusy() throws JposException, PrinterException {
+        assertReceiptJposError(113, 10157, DeviceError.DEVICE_BUSY);
+    }
+
+    @Test
+    public void printReceipt_WhenDeviceThrowsTimeout_ThrowsPrinterTimeOut() throws DeviceException, JposException {
+        //arrange
+        List<PrinterContent> testContents = new ArrayList<>();
+        when(mockPrinterLock.tryLock()).thenReturn(true);
+        doThrow(new JposException(JposConst.JPOS_E_TIMEOUT)).when(mockPrinterDevice).printContent(any(), anyInt());
+
+        //act
+        try {
+            printerManager.printReceipt(testContents);
+        }
+
+        //assert
+        catch (PrinterException printerException) {
+            assertEquals(PrinterError.PRINTER_TIME_OUT, printerException.getDeviceError());
             verify(mockPrinterLock).unlock();
             return;
         }

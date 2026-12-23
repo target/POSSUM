@@ -153,8 +153,11 @@ public class PrinterManager {
         try {
             printerDevice.printContent(contents,PrinterStationType.CHECK_PRINTER.getValue());
         } catch (JposException exception) {
-            PrinterException printerException = new PrinterException(exception);
-            throw printerException;
+            if (exception.getErrorCode() == JposConst.JPOS_E_TIMEOUT) {
+                throw new PrinterException(PrinterError.MICR_TIME_OUT);
+            } else {
+                throw new PrinterException(exception);
+            }
         } finally {
             printerLock.unlock();
         }

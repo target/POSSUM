@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
@@ -142,6 +144,13 @@ public class MicrControllerTest {
     }
 
     @Test
+    public void print_WhenExceptionHasNoDeviceError_RethrowsException() throws PrinterException {
+        PrinterException exception = new PrinterException((DeviceError) null);
+        doThrow(exception).when(mockPrinterManager).frankCheck(any());
+        assertSame(exception, assertThrows(PrinterException.class, () -> micrController.print(new ArrayList<>())));
+    }
+
+    @Test
     public void readCheck_CallsThroughToMicrManager() throws MicrException {
         //arrange
 
@@ -169,6 +178,13 @@ public class MicrControllerTest {
             return;
         }
         fail("Expected Exception, but got none.");
+    }
+
+    @Test
+    public void readCheck_WhenExceptionHasNoDeviceError_RethrowsException() throws MicrException {
+        MicrException exception = new MicrException((DeviceError) null);
+        doThrow(exception).when(mockMicrManager).readMICR(any());
+        assertSame(exception, assertThrows(MicrException.class, () -> micrController.readCheck()));
     }
 
     @Test
@@ -215,6 +231,13 @@ public class MicrControllerTest {
             return;
         }
         fail("Expected Exception, but got none.");
+    }
+
+    @Test
+    public void reconnect_WhenExceptionHasNoDeviceError_RethrowsException() throws DeviceException {
+        DeviceException exception = new DeviceException((DeviceError) null);
+        doThrow(exception).when(mockMicrManager).reconnectDevice();
+        assertSame(exception, assertThrows(DeviceException.class, () -> micrController.reconnect()));
     }
 
     @Test

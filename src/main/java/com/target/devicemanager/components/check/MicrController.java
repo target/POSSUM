@@ -57,13 +57,13 @@ public class MicrController {
     @PostMapping(value = "/check")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "OK"),
-            @ApiResponse(responseCode = "400", description = "COVER_OPEN, INVALID_FORMAT",
+            @ApiResponse(responseCode = "400", description = "COVER_OPEN, INVALID_FORMAT, INSERT_CHECK, REMOVE_CHECK",
                     content = @Content(schema = @Schema(implementation = PrinterError.class))),
-            @ApiResponse(responseCode = "500", description = "UNEXPECTED_ERROR",
-                    content = @Content(schema = @Schema(implementation = DeviceError.class))),
-            @ApiResponse(responseCode = "404", description = "DEVICE_OFFLINE / PRINT STATION MISSING",
+            @ApiResponse(responseCode = "500", description = "UNEXPECTED_ERROR, PRINT_HEAD_FAILURE",
                     content = @Content(schema = @Schema(implementation = PrinterError.class))),
-            @ApiResponse(responseCode = "408", description = "DEVICE_TIMEOUT",
+            @ApiResponse(responseCode = "404", description = "DEVICE_OFFLINE, ILLEGAL_OPERATION",
+                    content = @Content(schema = @Schema(implementation = PrinterError.class))),
+            @ApiResponse(responseCode = "408", description = "INSERT_CHECK_TIME_OUT",
                     content = @Content(schema = @Schema(implementation = PrinterError.class))),
             @ApiResponse(responseCode = "409", description = "DEVICE_BUSY",
                     content = @Content(schema = @Schema(implementation = DeviceError.class)))

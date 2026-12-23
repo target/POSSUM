@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -395,6 +396,176 @@ public class PrinterDeviceTest {
             return;
         } catch (JposException jposException) {
             fail("Expected PrinterException, got JposException");
+        }
+    }
+
+    @Test
+    public void printContent_WhenContentIsNull_ThrowsInvalidFormat() throws JposException {
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        List<PrinterContent> contents = new ArrayList<>();
+        contents.add(null);
+
+        PrinterException exception = assertThrows(PrinterException.class,
+                () -> printerDevice.printContent(contents, PrinterStationType.RECEIPT_PRINTER.getValue()));
+
+        assertEquals(PrinterError.INVALID_FORMAT, exception.getDeviceError());
+        verify(mockPrinter).clearOutput();
+    }
+
+    @Test
+    public void printContent_WhenContentTypeIsNull_ThrowsInvalidFormat() throws JposException {
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        TextContent content = new TextContent();
+        content.setType(null);
+
+        PrinterException exception = assertThrows(PrinterException.class,
+                () -> printerDevice.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue()));
+
+        assertEquals(PrinterError.INVALID_FORMAT, exception.getDeviceError());
+        verify(mockPrinter).clearOutput();
+    }
+
+    @Test
+    public void printContent_WhenOutputTimesOut_ReconnectsAndRethrowsTimeout() throws JposException {
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        when(mockDynamicPrinter.connect()).thenReturn(DynamicDevice.ConnectionResult.CONNECTED);
+        TextContent content = new TextContent();
+        content.setType(ContentType.TEXT);
+        JposException expected = new JposException(JposConst.JPOS_E_TIMEOUT);
+        doThrow(expected).when(mockDeviceListener).waitForOutputToComplete(anyLong(), any(TimeUnit.class));
+
+        JposException exception = assertThrows(JposException.class,
+                () -> printerDevice.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue()));
+
+        assertSame(expected, exception);
+        verify(mockDynamicPrinter).disconnect();
+        verify(mockDynamicPrinter).connect();
+        verify(mockPrinter).clearOutput();
+    }
+
+    @Test
+    public void printContent_WhenStatusErrorOccurs_ThrowsStatusError() throws JposException {
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        TextContent content = new TextContent();
+        content.setType(ContentType.TEXT);
+        PrinterException expected = new PrinterException(PrinterError.OUT_OF_PAPER);
+        PrinterErrorHandlingSingleton singleton = PrinterErrorHandlingSingleton.getPrinterErrorHandlingSingleton();
+        doAnswer(invocation -> {
+            singleton.setError(expected);
+            return null;
+        }).when(mockDeviceListener).waitForOutputToComplete(anyLong(), any(TimeUnit.class));
+
+        try {
+            assertSame(expected, assertThrows(PrinterException.class,
+                    () -> printerDevice.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue())));
+            verify(mockPrinter).clearOutput();
+        } finally {
+            singleton.clearError();
+        }
+    }
+
+    @Test
+    public void printContent_WhenPrinterIsNull_ReleasesLock() throws JposException {
+        when(mockDynamicPrinter.getDevice()).thenReturn(null);
+        TextContent content = new TextContent();
+        content.setType(ContentType.TEXT);
+
+        assertThrows(NullPointerException.class,
+                () -> printerDevice.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue()));
+
+        assertFalse(printerDevice.getIsLocked());
+        verify(mockPrinter, never()).clearOutput();
+    }
+
+    @Test
+    public void printContent_WhenReconnectLockUnavailable_SkipsReconnect() throws JposException, PrinterException, InterruptedException {
+        printerDeviceLock.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        when(mockConnectLock.tryLock(printerDeviceLock.getTryLockTimeout(), TimeUnit.SECONDS)).thenReturn(true, false);
+        TextContent content = new TextContent();
+        content.setType(ContentType.TEXT);
+
+        printerDeviceLock.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue());
+
+        verify(mockDynamicPrinter, never()).disconnect();
+        verify(mockPrinter).clearOutput();
+    }
+
+    @Test
+    public void printContent_WhenForceUnlockedBeforePrint_ThrowsTimeout() throws Exception {
+        assertForceUnlockedPrintTimesOut(true);
+    }
+
+    @Test
+    public void printContent_WhenForceUnlockedDuringOutputWait_ThrowsTimeout() throws Exception {
+        assertForceUnlockedPrintTimesOut(false);
+    }
+
+    private void assertForceUnlockedPrintTimesOut(boolean beforePrint) throws Exception {
+        CountDownLatch workerReady = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        CountDownLatch disconnectStarted = new CountDownLatch(1);
+        CountDownLatch releaseDisconnect = new CountDownLatch(1);
+        CountDownLatch reconnectStarted = new CountDownLatch(1);
+        AtomicReference<Thread> reconnectThread = new AtomicReference<>();
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        when(mockDynamicPrinter.connect()).thenAnswer(invocation -> {
+            reconnectThread.set(Thread.currentThread());
+            reconnectStarted.countDown();
+            return DynamicDevice.ConnectionResult.NOT_CONNECTED;
+        });
+        doAnswer(invocation -> {
+            disconnectStarted.countDown();
+            releaseDisconnect.await(2, TimeUnit.SECONDS);
+            return null;
+        }).when(mockDynamicPrinter).disconnect();
+        if (beforePrint) {
+            when(mockDynamicPrinter.getDevice()).thenAnswer(invocation -> {
+                workerReady.countDown();
+                try {
+                    releaseWorker.await();
+                } catch (InterruptedException ignored) {
+                    releaseWorker.await();
+                }
+                return mockPrinter;
+            });
+        } else {
+            doAnswer(invocation -> {
+                workerReady.countDown();
+                try {
+                    releaseWorker.await();
+                } catch (InterruptedException ignored) {
+                    releaseWorker.await();
+                    throw new JposException(JposConst.JPOS_E_TIMEOUT);
+                }
+                return null;
+            }).when(mockDeviceListener).waitForOutputToComplete(anyLong(), any(TimeUnit.class));
+        }
+        TextContent content = new TextContent();
+        content.setType(ContentType.TEXT);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<JposException> result = executor.submit(() -> assertThrows(JposException.class,
+                    () -> printerDevice.printContent(List.of(content), PrinterStationType.RECEIPT_PRINTER.getValue())));
+            assertTrue(workerReady.await(2, TimeUnit.SECONDS));
+            printerDevice.forceUnlock();
+            assertTrue(disconnectStarted.await(2, TimeUnit.SECONDS));
+            releaseWorker.countDown();
+            assertEquals(JposConst.JPOS_E_TIMEOUT, result.get(2, TimeUnit.SECONDS).getErrorCode());
+            releaseDisconnect.countDown();
+            assertTrue(reconnectStarted.await(2, TimeUnit.SECONDS));
+            reconnectThread.get().join(2000);
+            assertFalse(reconnectThread.get().isAlive());
+            verify(mockDynamicPrinter, times(1)).disconnect();
+        } finally {
+            releaseWorker.countDown();
+            releaseDisconnect.countDown();
+            executor.shutdownNow();
         }
     }
 
@@ -1067,24 +1238,93 @@ public class PrinterDeviceTest {
 
         //assert
         catch (JposException jposException) {
-            fail("Expected PrinterException, got JposException");
-        } catch (PrinterException printerException) {
+            assertEquals(JposConst.JPOS_E_ILLEGAL, jposException.getErrorCode());
             // getDevice: 1st printContent sync, 2nd paperEmptyCheck sync, 3rd reconnectR5Printer
             verify(mockDynamicPrinter, times(3)).getDevice();
             // getPhysicalDeviceName: 1st paperEmptyCheck, 2nd reconnectR5Printer
             verify(mockPrinter, times(2)).getPhysicalDeviceName();
             verify(mockPrinter, times(2)).transactionPrint(anyInt(), anyInt());
-            // invalid-format path does NOT reconnect
+            // illegal operation path does NOT reconnect
             verify(mockDynamicPrinter, never()).disconnect();
             verify(mockDynamicPrinter, never()).connect();
             // unlock called twice: once from reconnectR5Printer finally, once from printContent finally
             verify(mockConnectLock, times(2)).unlock();
             verify(mockPrinter).clearOutput();
-            assertEquals(PrinterError.INVALID_FORMAT, printerException.getDeviceError());
             return;
+        } catch (PrinterException printerException) {
+            fail("Expected JposException, got PrinterException");
         }
 
         fail("Expected Exception, but got none");
+    }
+
+    private void assertOutputErrorIsPropagated(int code, int extendedCode, int station) throws JposException {
+        List<PrinterContent> contents = new ArrayList<>();
+        TextContent textContent = new TextContent();
+        textContent.setType(ContentType.TEXT);
+        contents.add(textContent);
+        printerDevice.setDeviceConnected(true);
+        when(mockPrinter.getPhysicalDeviceName()).thenReturn("NotR5");
+        JposException expected = new JposException(code, extendedCode);
+        doThrow(expected).when(mockDeviceListener).waitForOutputToComplete(anyLong(), any(TimeUnit.class));
+
+        JposException exception = assertThrows(JposException.class, () -> printerDevice.printContent(contents, station));
+
+        assertSame(expected, exception);
+        assertEquals(code, exception.getErrorCode());
+        assertEquals(extendedCode, exception.getErrorCodeExtended());
+        verify(mockPrinter).clearOutput();
+        verify(mockDynamicPrinter, never()).disconnect();
+    }
+
+    @Test
+    public void printContent_When106_10170_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(106, 10170, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When106_10180_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(106, 10180, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When106_10181_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(106, 10181, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When106_10182_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(106, 10182, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When114_204_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(114, 204, PrinterStationType.CHECK_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When114_205_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(114, 205, PrinterStationType.CHECK_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When114_206_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(114, 206, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When111_10156_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(111, 10156, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When111_10157_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(111, 10157, PrinterStationType.RECEIPT_PRINTER.getValue());
+    }
+
+    @Test
+    public void printContent_When111_10159_PropagatesError() throws JposException {
+        assertOutputErrorIsPropagated(111, 10159, PrinterStationType.RECEIPT_PRINTER.getValue());
     }
 
     @Test
@@ -1106,21 +1346,22 @@ public class PrinterDeviceTest {
 
         //assert
         catch (JposException jposException) {
-            fail("Expected PrinterException, got JposException");
-        }  catch (PrinterException printerException) {
+            assertEquals(114, jposException.getErrorCode());
+            assertEquals(207, jposException.getErrorCodeExtended());
             // getDevice: 1st printContent sync, 2nd paperEmptyCheck sync, 3rd reconnectR5Printer
             verify(mockDynamicPrinter, times(3)).getDevice();
             // getPhysicalDeviceName: 1st paperEmptyCheck, 2nd reconnectR5Printer
             verify(mockPrinter, times(2)).getPhysicalDeviceName();
             verify(mockPrinter, times(2)).transactionPrint(anyInt(), anyInt());
-            // invalid-format path does NOT reconnect
+            // bad format path does NOT reconnect
             verify(mockDynamicPrinter, never()).disconnect();
             verify(mockDynamicPrinter, never()).connect();
             // unlock called twice: once from reconnectR5Printer finally, once from printContent finally
             verify(mockConnectLock, times(2)).unlock();
             verify(mockPrinter).clearOutput();
-            assertEquals(PrinterError.INVALID_FORMAT, printerException.getDeviceError());
             return;
+        }  catch (PrinterException printerException) {
+            fail("Expected JposException, got PrinterException");
         }
 
         fail("Expected Exception, but got none");
@@ -1470,6 +1711,39 @@ public class PrinterDeviceTest {
     }
 
     @Test
+    public void statusUpdateOccurred_WhenNearEmptyAfterPaperEmpty_ClearsPrinterBuffer() throws Exception {
+        printerDevice.setWasPaperEmpty(true);
+        when(mockStatusUpdateEvent.getStatus()).thenReturn(POSPrinterConst.PTR_SUE_REC_NEAREMPTY);
+        CountDownLatch commandsSent = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            commandsSent.countDown();
+            return null;
+        }).when(mockPrinter).printNormal(eq(POSPrinterConst.PTR_S_RECEIPT), anyString());
+
+        printerDevice.statusUpdateOccurred(mockStatusUpdateEvent);
+
+        assertTrue(commandsSent.await(2, TimeUnit.SECONDS));
+        assertFalse(printerDevice.getWasPaperEmpty());
+        verify(mockPrinter, times(2)).printNormal(eq(POSPrinterConst.PTR_S_RECEIPT), anyString());
+    }
+
+    @Test
+    public void statusUpdateOccurred_WhenClearBufferFails_HandlesError() throws Exception {
+        printerDevice.setWasPaperEmpty(true);
+        when(mockStatusUpdateEvent.getStatus()).thenReturn(POSPrinterConst.PTR_SUE_REC_NEAREMPTY);
+        CountDownLatch commandAttempted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            commandAttempted.countDown();
+            throw new JposException(JposConst.JPOS_E_FAILURE);
+        }).when(mockPrinter).printNormal(eq(POSPrinterConst.PTR_S_RECEIPT), anyString());
+
+        printerDevice.statusUpdateOccurred(mockStatusUpdateEvent);
+
+        assertTrue(commandAttempted.await(2, TimeUnit.SECONDS));
+        assertFalse(printerDevice.getWasPaperEmpty());
+    }
+
+    @Test
     public void statusUpdateOccurred_SingletonNotNull() {
         //arrange
         PrinterErrorHandlingSingleton printerErrorHandlingSingleton = PrinterErrorHandlingSingleton.getPrinterErrorHandlingSingleton();
@@ -1609,6 +1883,126 @@ public class PrinterDeviceTest {
     // -------------------------------------------------------------------------
     // forceUnlock() tests
     // -------------------------------------------------------------------------
+
+    @Test
+    public void forceUnlock_WhenOwnerHasExited_AttemptsRecovery() throws Exception {
+        when(mockConnectLock.tryLock(printerDeviceLock.getTryLockTimeout(), TimeUnit.SECONDS)).thenReturn(true);
+        CountDownLatch reconnectAttempt = new CountDownLatch(1);
+        AtomicBoolean ownerAcquiredLock = new AtomicBoolean(false);
+        AtomicReference<Thread> reconnectThread = new AtomicReference<>();
+        when(mockDynamicPrinter.connect()).thenAnswer(invocation -> {
+            reconnectThread.set(Thread.currentThread());
+            reconnectAttempt.countDown();
+            return DynamicDevice.ConnectionResult.NOT_CONNECTED;
+        });
+        Thread owner = new Thread(() -> ownerAcquiredLock.set(printerDeviceLock.tryLock()));
+        owner.start();
+        owner.join(2000);
+        assertFalse(owner.isAlive());
+        assertTrue(ownerAcquiredLock.get());
+
+        printerDeviceLock.forceUnlock();
+
+        assertTrue(reconnectAttempt.await(2, TimeUnit.SECONDS));
+        reconnectThread.get().join(2000);
+        assertFalse(reconnectThread.get().isAlive());
+        verify(mockDynamicPrinter).disconnect();
+    }
+
+    @Test
+    public void forceUnlock_WhenAllReconnectLocksFail_StopsAfterThreeAttempts() throws Exception {
+        CountDownLatch ownerReady = new CountDownLatch(1);
+        CountDownLatch releaseOwner = new CountDownLatch(1);
+        CountDownLatch reconnectAttempt = new CountDownLatch(1);
+        AtomicReference<Thread> reconnectThread = new AtomicReference<>();
+        when(mockConnectLock.tryLock(printerDeviceLock.getTryLockTimeout(), TimeUnit.SECONDS)).thenAnswer(invocation -> {
+            if (Thread.currentThread().getName().equals("printer-force-disconnect")) {
+                reconnectThread.set(Thread.currentThread());
+                reconnectAttempt.countDown();
+                return false;
+            }
+            return true;
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> owner = executor.submit(() -> {
+                assertTrue(printerDeviceLock.tryLock());
+                ownerReady.countDown();
+                try {
+                    releaseOwner.await();
+                } catch (InterruptedException ignored) {
+                    try {
+                        releaseOwner.await();
+                    } catch (InterruptedException secondInterrupt) {
+                        Thread.currentThread().interrupt();
+                    }
+                } finally {
+                    printerDeviceLock.unlock();
+                }
+            });
+            assertTrue(ownerReady.await(2, TimeUnit.SECONDS));
+            printerDeviceLock.forceUnlock();
+            assertTrue(reconnectAttempt.await(2, TimeUnit.SECONDS));
+            reconnectThread.get().join(5000);
+            assertFalse(reconnectThread.get().isAlive());
+            verify(mockConnectLock, times(4)).tryLock(printerDeviceLock.getTryLockTimeout(), TimeUnit.SECONDS);
+            verify(mockDynamicPrinter).disconnect();
+            verify(mockDynamicPrinter, never()).connect();
+            releaseOwner.countDown();
+            owner.get(2, TimeUnit.SECONDS);
+        } finally {
+            releaseOwner.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void forceUnlock_WhenReconnectPollingIsInterrupted_StopsRetrying() throws Exception {
+        CountDownLatch ownerReady = new CountDownLatch(1);
+        CountDownLatch releaseOwner = new CountDownLatch(1);
+        CountDownLatch reconnectAttempt = new CountDownLatch(1);
+        AtomicReference<Thread> reconnectThread = new AtomicReference<>();
+        when(mockConnectLock.tryLock(printerDeviceLock.getTryLockTimeout(), TimeUnit.SECONDS)).thenAnswer(invocation -> {
+            if (Thread.currentThread().getName().equals("printer-force-disconnect")) {
+                reconnectThread.set(Thread.currentThread());
+                Thread.currentThread().interrupt();
+                reconnectAttempt.countDown();
+                return false;
+            }
+            return true;
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> owner = executor.submit(() -> {
+                assertTrue(printerDeviceLock.tryLock());
+                ownerReady.countDown();
+                try {
+                    releaseOwner.await();
+                } catch (InterruptedException ignored) {
+                    try {
+                        releaseOwner.await();
+                    } catch (InterruptedException secondInterrupt) {
+                        Thread.currentThread().interrupt();
+                    }
+                } finally {
+                    printerDeviceLock.unlock();
+                }
+            });
+            assertTrue(ownerReady.await(2, TimeUnit.SECONDS));
+            printerDeviceLock.forceUnlock();
+            assertTrue(reconnectAttempt.await(2, TimeUnit.SECONDS));
+            reconnectThread.get().join(2000);
+            assertFalse(reconnectThread.get().isAlive());
+            assertTrue(reconnectThread.get().isInterrupted());
+            verify(mockDynamicPrinter).disconnect();
+            verify(mockDynamicPrinter, never()).connect();
+            releaseOwner.countDown();
+            owner.get(2, TimeUnit.SECONDS);
+        } finally {
+            releaseOwner.countDown();
+            executor.shutdownNow();
+        }
+    }
 
     /**
      * When forceUnlock() is called and no thread holds the lock (lockOwnerThread == null),
